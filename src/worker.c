@@ -7,11 +7,15 @@
 
 #include <stdlib.h>
 #include <assert.h>
+#include <errno.h>
+
+#include <sys/socket.h>
 
 #include <event2/event.h>
 #include <event2/http.h>
 #include <event2/buffer.h>
 #include <event2/keyvalq_struct.h>
+#include <event2/util.h>
 
 #include "server.h"
 #include "worker.h"
@@ -76,18 +80,31 @@ worker_handler(struct evhttp_request *req, void *arg) {
 void
 worker_free(worker *w) {
 	int i;
-	void *res;
 
-	i = pthread_cancel(w->t);
-	assert(i == 0);
+	if (w == NULL) return;
+	if (w->started) {
+		worker_stop(w);
+		i = pthread_join(w->t, NULL);
+		assert(i == 0);
+	}
 
-	i = pthread_join(w->t, &res);
-	assert(i == 0);
-	assert(res == PTHREAD_CANCELED);
-
-	evhttp_free(w->http);
-	event_base_free(w->base);
+	if (w->stop_sockets[0] >= 0) evutil_closesocket(w->stop_sockets[0]);
+	if (w->stop_sockets[1] >= 0) evutil_closesocket(w->stop_sockets[1]);
+	if (w->http != NULL) evhttp_free(w->http);
+	if (w->stop_event != NULL) event_free(w->stop_event);
+	if (w->base != NULL) event_base_free(w->base);
 	free(w);
+}
+
+static void
+worker_stop_handler(evutil_socket_t fd, short event, void *arg) {
+	char drain[32];
+	worker *w = arg;
+
+	(void)event;
+	while (recv(fd, drain, sizeof(drain), 0) > 0) {
+	}
+	event_base_loopexit(w->base, NULL);
 }
 
 static void *
@@ -101,6 +118,12 @@ worker_main(void *arg) {
 	w->http = evhttp_new(w->base);
 	assert(w->http != NULL);
 
+	w->stop_event = event_new(w->base, w->stop_sockets[0],
+		EV_READ|EV_PERSIST, &worker_stop_handler, w);
+	assert(w->stop_event != NULL);
+	ret = event_add(w->stop_event, NULL);
+	assert(ret == 0);
+
 	ret = evhttp_accept_socket(w->http, w->s->fd);
 	assert(ret == 0);
 
@@ -110,7 +133,13 @@ worker_main(void *arg) {
 	assert(ret == 0);
 
 	evhttp_free(w->http);
+	w->http = NULL;
+	event_free(w->stop_event);
+	w->stop_event = NULL;
 	event_base_free(w->base);
+	w->base = NULL;
+	evutil_closesocket(w->stop_sockets[0]);
+	w->stop_sockets[0] = -1;
 
 	return NULL;
 }
@@ -121,11 +150,42 @@ worker_new(server *s) {
 	w = calloc(1, sizeof(worker));
 
 	w->s = s;
+	w->stop_sockets[0] = -1;
+	w->stop_sockets[1] = -1;
 
 	return w;
 }
 
 void
 worker_start(worker *w) {
-	pthread_create(&w->t, NULL, worker_main, w);
+	int ret;
+
+	ret = evutil_socketpair(AF_UNIX, SOCK_DGRAM, 0, w->stop_sockets);
+	assert(ret == 0);
+	ret = evutil_make_socket_nonblocking(w->stop_sockets[0]);
+	assert(ret == 0);
+	ret = evutil_make_socket_nonblocking(w->stop_sockets[1]);
+	assert(ret == 0);
+
+	ret = pthread_create(&w->t, NULL, worker_main, w);
+	assert(ret == 0);
+	w->started = 1;
+}
+
+void
+worker_stop(worker *w) {
+	char stop;
+	int ret;
+
+	if (w == NULL || !w->started || w->stop_requested) return;
+
+	stop = 1;
+	do {
+		ret = send(w->stop_sockets[1], &stop, sizeof(stop), 0);
+	} while (ret < 0 && errno == EINTR);
+
+	assert(ret >= 0 || errno == EAGAIN || errno == EWOULDBLOCK);
+	if (ret >= 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+		w->stop_requested = 1;
+	}
 }
